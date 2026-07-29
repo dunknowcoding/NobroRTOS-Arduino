@@ -13,6 +13,22 @@ Current contents:
 - `src/NobroArduinoProviders.h` with bounded clock/deadline/ADC/generic-duty-PWM,
   optional I2C/SPI, and byte-I/O wrappers that delegate hardware ownership to the
   selected Arduino board package.
+- `src/NobroNiusAudio.h` with a fixed-capacity ES8311 playback/capture queue,
+  deadline accounting, backpressure, lifecycle, and recovery over the pinned
+  NiusAudio library.
+- `src/NobroEsp32Peripherals.h` with bounded continuous ADC/DMA frames, LEDC
+  duty output, and RMT pulse symbols. Each provider is optional and keeps
+  lifecycle, deadline, recovery, and vendor-resource ownership visible.
+- `src/NobroArduinoWiFiS3.h` with an opt-in UNO R4 WiFi association facade,
+  caller-sized scan output, runtime-only credentials, and explicit lifecycle.
+- `src/NobroArduinoNativeNetwork.h` with fixed TCP/UDP slots, caller-lent
+  payload buffers, DNS, stale-handle generations, and explicit mount receipts.
+- `src/NobroArduinoBLE.h` with an opt-in UNO R4 ArduinoBLE peripheral facade,
+  caller-owned events, provider disconnect, and explicit lifecycle.
+- `src/NobroArduinoEspWiFi.h` with the same opt-in station lifecycle over the
+  pinned Arduino-ESP32 board package on ESP32, ESP32-C3, and ESP32-S3.
+- `src/NobroArduinoEspBLE.h` with one bounded BLE peripheral facade over the
+  board package's Bluedroid (ESP32) or NimBLE (ESP32-C3/S3) host.
 - beginner, provider, complex robot/IoT, and report-reader examples compile-gated across AVR,
   UNO R4/RA4M1, ESP32-S3, and ArduinoNRF in the repository toolchain.
 
@@ -28,7 +44,7 @@ In Arduino IDE 2.x:
 For a local checkout, install the release archive with:
 
 ```bash
-arduino-cli lib install --zip-path NobroRTOS-Arduino-0.3.2.zip
+arduino-cli lib install --zip-path NobroRTOS-Arduino-0.3.3.zip
 ```
 
 Board cores own upload tools, bootloaders, USB configuration, pins, interrupts,
@@ -52,8 +68,8 @@ reports `not_exercised`. Its PWM result means the generic duty request was accep
 the facade, not that pulse timing or physical output was measured.
 
 Resolution requests are validated before any pin or core state is changed. The current
-facade policy accepts ADC/PWM widths of 10/8 bits on classic AVR, 1–16/1–14 on ESP32,
-{8, 10, 12, 14, 16}/1–16 on Renesas, and 1–14/1–16 on ArduinoNRF. An unrecognized
+facade policy accepts ADC/PWM widths of 10/8 bits on classic AVR, 1-16/1-14 on ESP32,
+{8, 10, 12, 14, 16}/1-16 on Renesas, and 1-14/1-16 on ArduinoNRF. An unrecognized
 Arduino core is kept at the portable 10-bit ADC and 8-bit duty interface; other widths
 are rejected and no possibly-missing resolution setter is called. SPI transfers likewise
 return `false` until `begin()` succeeds, including for otherwise valid buffers.
@@ -83,6 +99,185 @@ calls. Zero execution/resource budgets and arithmetic overflow are rejected fail
 Production execution still uses generated/core firmware, so a passing preview is not
 measured WCET evidence.
 
+## NiusAudio composition
+
+Install NiusAudio 0.3.2 and include its facade explicitly:
+
+```cpp
+#include <NiusAudio.h>
+#include <NobroRTOS.h>
+#include <NobroNiusAudio.h>
+
+NiusAudioWeActEs8311Board codec;
+nobro::NiusEs8311AudioAdapter<2, 96> audio(codec);
+```
+
+The adapter stores exactly two frames of at most 96 signed 16-bit samples.
+`submit()` rejects an oversized or full queue, `pump(max_block_us)` sends at
+most one frame, and `capture(..., max_block_us)` records partial transfers and
+deadline misses. NiusAudio and Arduino-ESP32 still own codec and I2S/DMA
+implementation details; their runtime reservations are priced at the exact
+board binding rather than hidden inside the portable contract. That binding
+is limited to the shown 16 kHz mono signed-16 format, 96-sample frames, two
+queue slots, and 100 capture/playback transfers per second; another shape
+requires its own evidence and price.
+
+## ESP32 continuous ADC, LEDC, and RMT
+
+Include the optional facade only in ESP32 sketches:
+
+```cpp
+#include <NobroEsp32Peripherals.h>
+
+nobro::Esp32ContinuousAdc<2> adc;
+nobro::Esp32PersistentContinuousAdc<2, 32> sustainedAdc;
+nobro::Esp32LedcPwm pwm(4);
+nobro::Esp32RmtPulse<8> pulse(5);
+```
+
+The template capacities are the maximum retained pins, conversions per
+channel, or pulse symbols, so RAM is visible at compile time. Calls reject
+invalid shapes and report lifecycle, transport, partial-frame, and deadline
+failures. `Esp32ContinuousAdc` is the compact Arduino convenience path.
+`Esp32PersistentContinuousAdc` is preferable for sustained sampling: ESP-IDF
+reads into its DMA-aligned object storage, so no heap allocation occurs per
+frame. Both expose `alignedConversionsPerChannel()` and reject a request the
+vendor core would silently widen, preserving averaging and deadline meaning.
+Each sample contains the averaged raw code and the factory-calibrated
+millivolt result from the pinned ESP-IDF calibration scheme.
+Only one process-wide continuous ADC provider may be mounted at a time.
+
+Three-run physical comparisons on C3 and P4 found zero ADC-specific transient
+heap above the common measurement floor for the persistent path, versus
+80/144 bytes for the convenience path. Worst active cycles/read improved by
+about 39-40% with unchanged p99 latency. The persistent path traded
+40/192 bytes of observed task-stack high-water; in an equivalent S3 build it
+used 20,520 B flash / 456 B static RAM versus 21,108 B / 368 B for the compact
+path. Interleaved ADC, LEDC, and RMT, quiescence/recovery/release, and exact
+flash restoration passed on both physical targets. The exact S3 persistent
+binding additionally passed 1,250 reads/s, ten recoveries, zero transient
+heap, and concurrent physical ES8311 playback/capture. Its fixed/runtime
+price is configuration-specific. Unreferenced ADC inputs prove transport and
+calibrated conversion execution, not absolute voltage accuracy. Defining
+`NOBRO_ESP32_PERIPHERALS_DISABLED`
+before the include removes all three providers and their vendor symbols.
+
+Use `quiesce()` when the configuration must remain recoverable. Use
+`release()` to stop and deinitialize/detach the vendor engine, forget its
+configuration, and return the provider to `Down`; configure it again before
+reuse. This explicit split makes optional modules detachable without hiding
+vendor resources behind object lifetime.
+
+## UNO R4 WiFiS3 association
+
+Include the optional facade only in an UNO R4 WiFi sketch:
+
+```cpp
+#include <NobroArduinoWiFiS3.h>
+
+nobro::ArduinoWiFiS3Stack wifi;
+nobro::ArduinoWiFiS3Network network;
+```
+
+`mount()`, `scan()`, `join()`, `poll()`, `leave()`, `quiesce()`, and
+`recover()` keep association lifecycle explicit. `scan()` copies no more than
+the caller-provided record capacity. `join()` accepts borrowed byte spans, so
+credentials are never retained in the adapter. The Arduino Renesas WiFiS3
+library remains authoritative for the board's UART/coprocessor protocol.
+
+WiFiS3 internally uses dynamic strings and synchronous modem calls. The
+facade reports a deadline miss after a call returns; it cannot preempt that
+call. After association, mount `network` as a separate logical instance. It
+owns one fixed TCP and one fixed UDP slot, while endpoint and payload storage
+remain caller-controlled; its capabilities explicitly report vendor-managed
+internal buffers.
+One exact UNO R4/WiFiS3 0.6.0 workload passed three state-restoring scan,
+association, DNS, 25-transaction HTTP, leave, quiesce, and recovery cycles at
+one operation/s. Its complete RA workload image, heap/stack/CPU/latency,
+SCI1/IRQ ownership, and official controller application image are
+configuration-priced. The controller release ELF/map additionally pins
+64,628 B static RAM and source minima of 22,288 B across three persistent
+application/USB task stacks. Controller retained/transient heap, complete
+task/stack reservations, CPU, BLE coexistence, other firmware versions, and
+other workloads remain separate. Define
+`NOBRO_WIFI_S3_DISABLED` before including the facade to remove both Nobro and
+WiFiS3 symbols from that composition.
+
+## UNO R4 ArduinoBLE peripheral
+
+Install ArduinoBLE 2.1.0, then include the optional facade:
+
+```cpp
+#include <NobroArduinoBLE.h>
+
+nobro::ArduinoBleStack ble;
+```
+
+The exact UNO R4 profile uses ArduinoBLE's official
+`HCIVirtualTransportAT` over the installed Arduino Renesas WiFiS3 modem.
+Nobro admits one mounted global stack, one service, one characteristic, one
+logical connection, and 20-byte values. The facade exposes explicit
+mount/advertise/poll/respond/disconnect/quiesce/recover calls and caller-owned
+events. It supplies the missing UNO R4 `HCIEND` teardown in ArduinoBLE 2.1.0
+and bounds the library's cleared-service retain across remounts.
+
+Three exact physical cycles passed advertising discovery, connect, 15 writes,
+21 reads, 18 required notifications, provider disconnect, quiesce/remount,
+owned recovery, and 15 WiFiS3 DNS/TCP transactions while the BLE link remained
+connected and subscribed. RA-side heap did not grow, and both targets were
+restored byte-for-byte. WiFiS3 modem calls remain synchronous, so this proves
+link coexistence and post-WiFi GATT recovery rather than preemptible GATT
+service during a blocking modem call. The complete controller retained/
+transient-heap, task/stack, and CPU price remains unmeasured.
+Define `NOBRO_ARDUINO_BLE_DISABLED` before including the facade to keep
+ArduinoBLE symbols out of the composition.
+
+## Arduino-ESP32 WiFi association
+
+Include `NobroArduinoEspWiFi.h` explicitly on an ESP32-family Arduino target:
+
+```cpp
+#include <NobroArduinoEspWiFi.h>
+
+nobro::ArduinoEspWiFiStack wifi;
+nobro::ArduinoEspNativeNetwork network;
+```
+
+The facade uses the board package's official `WiFi` stack and bundled ESP-IDF
+driver, keeps credentials runtime-only, and exposes a bounded scan and
+association lifecycle. The separately mounted `network` object uses the same
+fixed-slot TCP/UDP/DNS contract as WiFiS3. The exact C3 path has repeated association, DNS, TCP,
+leave, quiesce, and recovery evidence as well as a byte-identical disabled
+composition. Arduino-ESP32/ESP-IDF still owns its radio, event loop, TCP/IP
+stack, heap, and tasks. The exact no-debug C3 workload is configuration-priced
+for four HTTP transactions/s; other workloads, ESP32-family targets, and
+WiFi/BLE coexistence are not inferred from it.
+Define `NOBRO_ESP_WIFI_DISABLED` before the include to remove the facade and
+vendor WiFi symbols from that composition.
+
+## Arduino-ESP32 BLE peripheral
+
+Include the opt-in facade; the installed Arduino-ESP32 3.3.10 package already
+supplies the required BLE library:
+
+```cpp
+#include <NobroArduinoEspBLE.h>
+
+nobro::ArduinoEspBleStack ble;
+```
+
+The facade exposes one global stack, service, read/write/notify
+characteristic, four-event fixed callback ring, and 20-byte values. Classic
+ESP32 keeps the package's Bluedroid host; ESP32-C3/S3 keep NimBLE. All three
+`NOBRO_ESP_BLE_DISABLED` builds equal their same-target baselines and enabled
+images compile. Exact classic ESP32 and ESP32-C3 bindings additionally have
+two independent eight-cycle physical GATT, quiesce/recovery, and WiFi DNS/TCP
+coexistence campaigns. C3 has a scoped incremental BLE price over its
+separately priced WiFi workload. Classic ESP32 publishes only the measured
+whole WiFi+Bluedroid composition because a matching standalone WiFi baseline
+is not yet priced. ESP32-S3 and other workloads still require their own
+physical evidence and prices.
+
 ## Relationship to the full NobroRTOS repository
 
 This repository is the Arduino-facing distribution, not a duplicate Rust source
@@ -97,6 +292,6 @@ building native NobroRTOS firmware, adding a port/adapter, or running the comple
 validation matrix. See
 <https://github.com/dunknowcoding/NobroRTOS/blob/master/docs/ARDUINO_PLATFORMIO.md>.
 
-`python tools/package_arduino.py --check` verifies the vendored canonical
-headers and license. `--zip` writes a self-contained installable archive under
-the ignored `_work/` directory.
+`python tools/release/package_arduino.py --check` verifies the vendored canonical
+headers and license. Release archives are generated from that verified package
+surface and are not source-controlled.

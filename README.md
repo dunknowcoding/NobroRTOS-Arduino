@@ -295,3 +295,14 @@ validation matrix. See
 `python tools/release/package_arduino.py --check` verifies the vendored canonical
 headers and license. Release archives are generated from that verified package
 surface and are not source-controlled.
+
+### STM32 build and core integration
+
+This package installs as **NobroRTOS**. Run `bash extras/verify-stm32.sh`
+with STM32duino 3.1.0 for the standalone BeginnerApp admission example.
+
+For CoreDispatch, also install [NobroRTOSCore](https://github.com/dunknowcoding/NobroRTOS).
+The example declares the same frequency in the application and scheduler.
+The application performs its own admission check. The core executes the
+callback when the sketch calls releaseDue and runReady. Check the dispatch
+count in the serial monitor at 115200 baud.
